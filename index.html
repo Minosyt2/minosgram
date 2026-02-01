@@ -1,0 +1,385 @@
+# app.py - основное приложение социальной сети
+from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, send_from_directory
+from flask_sqlalchemy import SQLAlchemy
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+from datetime import datetime
+import os
+from functools import wraps
+
+app = Flask(__name__)
+app.config['SECRET_KEY'] = 'ваш-секретный-ключ'
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///social_network.db'
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['UPLOAD_FOLDER'] = 'static/uploads'
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
+
+ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'mp4', 'mov', 'avi'}
+
+db = SQLAlchemy(app)
+
+# Модели базы данных
+class User(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=False)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password = db.Column(db.String(200), nullable=False)
+    avatar = db.Column(db.String(200), default='default_avatar.png')
+    bio = db.Column(db.Text)
+    is_admin = db.Column(db.Boolean, default=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    # Отношения
+    posts = db.relationship('Post', backref='author', lazy=True)
+    comments = db.relationship('Comment', backref='author', lazy=True)
+    likes = db.relationship('Like', backref='user', lazy=True)
+    followers = db.relationship('Follow', foreign_keys='Follow.followed_id', backref='followed', lazy=True)
+    following = db.relationship('Follow', foreign_keys='Follow.follower_id', backref='follower', lazy=True)
+    saved_posts = db.relationship('SavedPost', backref='user', lazy=True)
+
+class Post(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    content = db.Column(db.Text, nullable=False)
+    image = db.Column(db.String(200))
+    video = db.Column(db.String(200))
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    # Отношения
+    comments = db.relationship('Comment', backref='post', lazy=True, cascade='all, delete-orphan')
+    likes = db.relationship('Like', backref='post', lazy=True, cascade='all, delete-orphan')
+
+class Comment(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    content = db.Column(db.Text, nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    post_id = db.Column(db.Integer, db.ForeignKey('post.id'), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+class Like(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    post_id = db.Column(db.Integer, db.ForeignKey('post.id'), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    __table_args__ = (db.UniqueConstraint('user_id', 'post_id', name='unique_like'),)
+
+class Follow(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    follower_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    followed_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    __table_args__ = (db.UniqueConstraint('follower_id', 'followed_id', name='unique_follow'),)
+
+class SavedPost(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    post_id = db.Column(db.Integer, db.ForeignKey('post.id'), nullable=False)
+    saved_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+# Декораторы для проверки авторизации и админки
+def login_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'user_id' not in session:
+            return redirect(url_for('login'))
+        return f(*args, **kwargs)
+    return decorated_function
+
+def admin_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'user_id' not in session:
+            return redirect(url_for('login'))
+        user = User.query.get(session['user_id'])
+        if not user or not user.is_admin:
+            flash('Требуются права администратора')
+            return redirect(url_for('index'))
+        return f(*args, **kwargs)
+    return decorated_function
+
+def allowed_file(filename):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+# Основные маршруты
+@app.route('/')
+def index():
+    if 'user_id' in session:
+        user = User.query.get(session['user_id'])
+        # Посты от пользователей, на которых подписан
+        following_ids = [f.followed_id for f in user.following]
+        following_ids.append(user.id)  # Добавляем свои посты
+        posts = Post.query.filter(Post.user_id.in_(following_ids)).order_by(Post.created_at.desc()).all()
+        return render_template('index.html', user=user, posts=posts)
+    return render_template('landing.html')
+
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    if request.method == 'POST':
+        username = request.form['username']
+        email = request.form['email']
+        password = request.form['password']
+        
+        if User.query.filter_by(username=username).first():
+            flash('Имя пользователя уже занято')
+            return redirect(url_for('register'))
+        
+        if User.query.filter_by(email=email).first():
+            flash('Email уже зарегистрирован')
+            return redirect(url_for('register'))
+        
+        hashed_password = generate_password_hash(password)
+        user = User(username=username, email=email, password=hashed_password)
+        
+        # Первый пользователь - админ
+        if User.query.count() == 0:
+            user.is_admin = True
+        
+        db.session.add(user)
+        db.session.commit()
+        
+        session['user_id'] = user.id
+        flash('Регистрация успешна!')
+        return redirect(url_for('index'))
+    
+    return render_template('register.html')
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if request.method == 'POST':
+        username = request.form['username']
+        password = request.form['password']
+        
+        user = User.query.filter_by(username=username).first()
+        
+        if user and check_password_hash(user.password, password):
+            session['user_id'] = user.id
+            flash('Вход выполнен успешно!')
+            return redirect(url_for('index'))
+        else:
+            flash('Неверное имя пользователя или пароль')
+    
+    return render_template('login.html')
+
+@app.route('/logout')
+def logout():
+    session.pop('user_id', None)
+    flash('Вы вышли из системы')
+    return redirect(url_for('index'))
+
+@app.route('/profile/<username>')
+def profile(username):
+    user = User.query.filter_by(username=username).first_or_404()
+    posts = Post.query.filter_by(user_id=user.id).order_by(Post.created_at.desc()).all()
+    followers_count = len(user.followers)
+    following_count = len(user.following)
+    
+    is_following = False
+    if 'user_id' in session:
+        current_user = User.query.get(session['user_id'])
+        is_following = Follow.query.filter_by(follower_id=current_user.id, followed_id=user.id).first() is not None
+    
+    return render_template('profile.html', user=user, posts=posts, 
+                          followers_count=followers_count, following_count=following_count,
+                          is_following=is_following)
+
+@app.route('/create_post', methods=['POST'])
+@login_required
+def create_post():
+    content = request.form['content']
+    image = None
+    video = None
+    
+    if 'media' in request.files:
+        file = request.files['media']
+        if file and file.filename != '' and allowed_file(file.filename):
+            filename = secure_filename(f"{datetime.now().timestamp()}_{file.filename}")
+            file_ext = filename.rsplit('.', 1)[1].lower()
+            
+            if file_ext in ['mp4', 'mov', 'avi']:
+                video = filename
+            else:
+                image = filename
+            
+            file.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
+    
+    post = Post(content=content, image=image, video=video, user_id=session['user_id'])
+    db.session.add(post)
+    db.session.commit()
+    
+    flash('Пост создан!')
+    return redirect(url_for('index'))
+
+@app.route('/like_post/<int:post_id>', methods=['POST'])
+@login_required
+def like_post(post_id):
+    existing_like = Like.query.filter_by(user_id=session['user_id'], post_id=post_id).first()
+    
+    if existing_like:
+        db.session.delete(existing_like)
+        db.session.commit()
+        return jsonify({'liked': False})
+    else:
+        like = Like(user_id=session['user_id'], post_id=post_id)
+        db.session.add(like)
+        db.session.commit()
+        return jsonify({'liked': True})
+
+@app.route('/comment/<int:post_id>', methods=['POST'])
+@login_required
+def add_comment(post_id):
+    content = request.form['content']
+    comment = Comment(content=content, user_id=session['user_id'], post_id=post_id)
+    db.session.add(comment)
+    db.session.commit()
+    
+    return redirect(request.referrer or url_for('index'))
+
+@app.route('/follow/<int:user_id>', methods=['POST'])
+@login_required
+def follow_user(user_id):
+    if user_id == session['user_id']:
+        return jsonify({'error': 'Нельзя подписаться на себя'}), 400
+    
+    existing_follow = Follow.query.filter_by(follower_id=session['user_id'], followed_id=user_id).first()
+    
+    if existing_follow:
+        db.session.delete(existing_follow)
+        db.session.commit()
+        return jsonify({'following': False})
+    else:
+        follow = Follow(follower_id=session['user_id'], followed_id=user_id)
+        db.session.add(follow)
+        db.session.commit()
+        return jsonify({'following': True})
+
+@app.route('/save_post/<int:post_id>', methods=['POST'])
+@login_required
+def save_post(post_id):
+    existing_save = SavedPost.query.filter_by(user_id=session['user_id'], post_id=post_id).first()
+    
+    if existing_save:
+        db.session.delete(existing_save)
+        db.session.commit()
+        return jsonify({'saved': False})
+    else:
+        saved_post = SavedPost(user_id=session['user_id'], post_id=post_id)
+        db.session.add(saved_post)
+        db.session.commit()
+        return jsonify({'saved': True})
+
+@app.route('/saved')
+@login_required
+def saved_posts():
+    user = User.query.get(session['user_id'])
+    saved_posts = [sp.post for sp in user.saved_posts]
+    return render_template('saved.html', saved_posts=saved_posts)
+
+@app.route('/search')
+def search():
+    query = request.args.get('q', '')
+    users = User.query.filter(User.username.contains(query)).all()
+    posts = Post.query.filter(Post.content.contains(query)).all()
+    return render_template('search.html', users=users, posts=posts, query=query)
+
+# Админ панель
+@app.route('/admin')
+@admin_required
+def admin_panel():
+    users = User.query.all()
+    posts = Post.query.order_by(Post.created_at.desc()).all()
+    stats = {
+        'total_users': User.query.count(),
+        'total_posts': Post.query.count(),
+        'total_comments': Comment.query.count(),
+        'total_likes': Like.query.count()
+    }
+    return render_template('admin.html', users=users, posts=posts, stats=stats)
+
+@app.route('/admin/delete_post/<int:post_id>')
+@admin_required
+def admin_delete_post(post_id):
+    post = Post.query.get_or_404(post_id)
+    
+    # Удаляем медиа файлы
+    if post.image:
+        try:
+            os.remove(os.path.join(app.config['UPLOAD_FOLDER'], post.image))
+        except:
+            pass
+    if post.video:
+        try:
+            os.remove(os.path.join(app.config['UPLOAD_FOLDER'], post.video))
+        except:
+            pass
+    
+    db.session.delete(post)
+    db.session.commit()
+    flash('Пост удален')
+    return redirect(url_for('admin_panel'))
+
+@app.route('/admin/toggle_admin/<int:user_id>')
+@admin_required
+def toggle_admin(user_id):
+    user = User.query.get_or_404(user_id)
+    if user.id == session['user_id']:
+        flash('Нельзя изменить свои права администратора')
+    else:
+        user.is_admin = not user.is_admin
+        db.session.commit()
+        flash(f'Права администратора {"выданы" if user.is_admin else "отозваны"} для {user.username}')
+    return redirect(url_for('admin_panel'))
+
+@app.route('/admin/delete_user/<int:user_id>')
+@admin_required
+def admin_delete_user(user_id):
+    user = User.query.get_or_404(user_id)
+    if user.id == session['user_id']:
+        flash('Нельзя удалить себя')
+    else:
+        # Удаляем аватар если не дефолтный
+        if user.avatar and user.avatar != 'default_avatar.png':
+            try:
+                os.remove(os.path.join(app.config['UPLOAD_FOLDER'], user.avatar))
+            except:
+                pass
+        
+        db.session.delete(user)
+        db.session.commit()
+        flash('Пользователь удален')
+    return redirect(url_for('admin_panel'))
+
+# Настройки профиля
+@app.route('/settings', methods=['GET', 'POST'])
+@login_required
+def settings():
+    user = User.query.get(session['user_id'])
+    
+    if request.method == 'POST':
+        if 'avatar' in request.files:
+            file = request.files['avatar']
+            if file and file.filename != '' and allowed_file(file.filename):
+                # Удаляем старый аватар если не дефолтный
+                if user.avatar and user.avatar != 'default_avatar.png':
+                    try:
+                        os.remove(os.path.join(app.config['UPLOAD_FOLDER'], user.avatar))
+                    except:
+                        pass
+                
+                filename = secure_filename(f"avatar_{session['user_id']}_{datetime.now().timestamp()}.{file.filename.rsplit('.', 1)[1].lower()}")
+                file.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
+                user.avatar = filename
+        
+        user.bio = request.form.get('bio', '')
+        db.session.commit()
+        flash('Настройки сохранены')
+        return redirect(url_for('settings'))
+    
+    return render_template('settings.html', user=user)
+
+if __name__ == '__main__':
+    with app.app_context():
+        db.create_all()
+        # Создаем папку для загрузок если ее нет
+        if not os.path.exists(app.config['UPLOAD_FOLDER']):
+            os.makedirs(app.config['UPLOAD_FOLDER'])
+    app.run(debug=True)
